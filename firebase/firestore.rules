@@ -1,0 +1,155 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function userExists() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    // المالك / المطور: صلاحيات كاملة على المنصة كلها
+    function isOwner() {
+      return userExists() && userData().role == 'owner' && userData().active != false;
+    }
+
+    // مدير مطعم: صلاحيات على مطعمه فقط (ولا يمكنه تعديل حالة التفعيل أو الرابط)
+    function isManagerOf(tenantId) {
+      return userExists()
+        && userData().role == 'manager'
+        && userData().active != false
+        && userData().tenantId == tenantId;
+    }
+
+    function canManageTenant(tenantId) {
+      return isOwner() || isManagerOf(tenantId);
+    }
+
+    match /templates/{id} {
+      allow read, create, update: if isOwner();
+      match /versions/{v} { allow read, create: if isOwner(); }
+    }
+    match /users/{uid} {
+      // المالك يقرأ الكل، والمستخدم يقرأ بطاقته فقط (لاحتياج تسجيل الدخول لفحص دوره)
+      allow get, list: if isOwner() || (signedIn() && request.auth.uid == uid);
+
+      allow create: if isOwner();
+      // المالك فقط يعدل الحسابات، مع منع تخفيض رتبة أي مالك
+      allow update: if isOwner()
+        && !(resource.data.role == 'owner' && request.resource.data.role != 'owner');
+
+      // المالك يحذف أي حساب ما عدا حسابات الملاك
+      allow delete: if isOwner() && resource.data.role != 'owner';
+    }
+
+    // ============ المطاعم (المستأجرون) ============
+    match /tenants/{tenantId} {
+      // بطاقة المطعم: عامة القراءة للمطاعم المفعّلة فقط
+      // (السطر الأول يسمح بقراءة المستند غير الموجود كي تعرض صفحة المنيو رسالة "غير موجود" بدل خطأ صلاحيات)
+      allow get: if !exists(/databases/$(database)/documents/tenants/$(tenantId))
+        || resource.data.active == true
+        || canManageTenant(tenantId);
+      allow list: if isOwner() || resource.data.active == true;
+
+      // إنشاء وحذف المطاعم: المالك فقط
+      allow create, delete: if isOwner();
+
+      // التعديل: المالك أو مدير المطعم نفسه، مع منع المدير من العبث
+      // بحالة التفعيل (active) أو بالرابط (slug = معرف المستند)
+      allow update: if canManageTenant(tenantId) && (
+        isOwner()
+        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','tagline','logo','headerImage','currency','whatsapp','phone','address','mapsUrl','instagram','facebook','tiktok','telegram','snapchat','loadingIcon'])
+      );
+
+      // ---- الأقسام والأصنام: عامة للقراءة للمطاعم المفعّلة ----
+      match /branding/{key} {
+        function valid(d) {
+          return d.keys().hasOnly(['templateId','version','primary','background','radius','base','baseVersion'])
+            && d.templateId in ['classic','coffee','luxury','dessert','fast','minimal','juice']
+            && d.get('base','').matches('^[a-zA-Z0-9]{0,30}$') && d.get('baseVersion',1) is int && d.get('baseVersion',1)>0
+            && d.version == 1 && d.radius is int && d.radius >= 0 && d.radius <= 36
+            && d.primary.matches('^#[0-9A-Fa-f]{6}$') && d.background.matches('^#[0-9A-Fa-f]{6}$');
+        }
+        function sameTemplate() {
+          let path = /databases/$(database)/documents/tenants/$(tenantId)/branding/published;
+          let old = exists(path) ? get(path).data : {'templateId':'classic'};
+          return request.resource.data.templateId == old.templateId && request.resource.data.get('base','') == old.get('base','') && request.resource.data.get('baseVersion',1) == old.get('baseVersion',1);
+        }
+        function validBase(d) {
+          let base = d.get('base','none');
+          let path = /databases/$(database)/documents/templates/$(base);
+          return !('base' in d) || sameTemplate() || (exists(path) && get(path).data.active == true && get(path).data.design.templateId == d.templateId && get(path).data.design.baseVersion == d.baseVersion);
+        }
+        function previousCopy() {
+          let path = /databases/$(database)/documents/tenants/$(tenantId)/branding/published;
+          return key == 'previous' && exists(path) && request.resource.data == get(path).data;
+        }
+        allow get: if canManageTenant(tenantId) || (key == 'published' && get(/databases/$(database)/documents/tenants/$(tenantId)).data.active == true);
+        allow create, update: if valid(request.resource.data) && ((isOwner() && (key == 'previous' || (key in ['draft','published'] && validBase(request.resource.data)))) || (isManagerOf(tenantId) && (previousCopy() || (key in ['draft','published'] && sameTemplate()))));
+        allow delete: if key == 'draft' && canManageTenant(tenantId);
+      }
+      match /designLog/{id} {
+        allow read: if canManageTenant(tenantId);
+        allow create: if canManageTenant(tenantId) && request.resource.data.uid == request.auth.uid && request.resource.data.at == request.time && request.resource.data.key in ['published','draft'] && request.resource.data.keys().hasOnly(['uid','at','key','old','target']) && request.resource.data.target == getAfter(/databases/$(database)/documents/tenants/$(tenantId)/branding/$(request.resource.data.key)).data;
+      }
+      match /settings/features {
+        allow get: if canManageTenant(tenantId) || get(/databases/$(database)/documents/tenants/$(tenantId)).data.active == true;
+        allow create, update: if isOwner() && request.resource.data.keys().hasOnly(['onlineOrders']) && request.resource.data.onlineOrders is bool;
+      }
+      match /categories/{catId} {
+        allow read: if get(/databases/$(database)/documents/tenants/$(tenantId)).data.active == true
+          || canManageTenant(tenantId);
+        allow write: if canManageTenant(tenantId);
+      }
+      match /products/{prodId} {
+        allow read: if get(/databases/$(database)/documents/tenants/$(tenantId)).data.active == true
+          || canManageTenant(tenantId);
+        allow write: if canManageTenant(tenantId);
+      }
+
+      match /orders/{orderId} {
+        allow read: if canManageTenant(tenantId);
+        allow create: if (!exists(/databases/$(database)/documents/tenants/$(tenantId)/settings/features) || get(/databases/$(database)/documents/tenants/$(tenantId)/settings/features).data.onlineOrders == true)
+          && get(/databases/$(database)/documents/tenants/$(tenantId)).data.active == true
+          && request.resource.data.keys().hasOnly(['customerName', 'location', 'orderType', 'items', 'total', 'status', 'createdAt', 'source'])
+          && request.resource.data.customerName is string
+          && request.resource.data.customerName.size() > 0
+          && request.resource.data.customerName.size() <= 80
+          && request.resource.data.location is string
+          && request.resource.data.location.size() > 0
+          && request.resource.data.location.size() <= 200
+          && request.resource.data.orderType is string
+          && request.resource.data.orderType.size() <= 40
+          && request.resource.data.items is list
+          && request.resource.data.items.size() > 0
+          && request.resource.data.items.size() <= 40
+          && request.resource.data.total is number
+          && request.resource.data.total >= 0
+          && request.resource.data.total <= 1000000
+          && request.resource.data.status == 'new'
+          && request.resource.data.source == 'whatsapp';
+        allow update: if canManageTenant(tenantId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+        allow delete: if isOwner();
+      }
+    }
+
+    // ============ البنية القديمة (نسخة ما قبل SaaS) ============
+    // للقراءة فقط بواسطة المالك — تستخدمها أداة "ترحيل البيانات القديمة"
+    match /categories/{catId} {
+      allow read: if isOwner();
+      allow write: if false;
+    }
+    match /products/{prodId} {
+      allow read: if isOwner();
+      allow write: if false;
+    }
+  }
+}
